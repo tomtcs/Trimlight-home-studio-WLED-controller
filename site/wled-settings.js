@@ -132,8 +132,28 @@
     return layout;
   }
 
+  const outputPin = output => String(output?.pin ?? '').replace(/\s/g, '');
+  function outputIndex(output, outputs, fallback) {
+    const pin = outputPin(output);
+    if (pin && outputs.some(bus => outputPin(bus))) return outputs.findIndex(bus => outputPin(bus) === pin);
+    return fallback < outputs.length ? fallback : -1;
+  }
+  function mergeSettings(patch = {}) {
+    const saved = read(), next = { ...saved, ...patch };
+    if (!Array.isArray(patch.outputs)) return next;
+    const positions = saved.outputs.map((output, i) => outputIndex(output, next.outputs, i));
+    next.houseViews = clone(next.houseViews || {});
+    for (const view of Object.values(next.houseViews)) {
+      view.lines = (view.lines || []).flatMap(line => {
+        if (line.kind !== 'landscape') return [line];
+        const index = positions[line.output - 1] ?? (line.output <= next.outputs.length ? line.output - 1 : -1);
+        return index < 0 ? [] : [{ ...line, output: index + 1 }];
+      });
+    }
+    return next;
+  }
   async function saveSettings(patch) {
-    const next = Object.assign(read(), patch || {});
+    const next = mergeSettings(patch || {});
     if (window.TL_SERVER_STATE) {
       const response = await fetch(window.TLApi('/api/settings'), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(next) });
       if (!response.ok) { const failure = await response.json().catch(() => ({})); throw new Error(failure.error || `Could not save settings (HTTP ${response.status}).`); }
@@ -229,7 +249,10 @@
       if (ins.length > 6) throw new Error(`WLED reports ${ins.length} outputs; this setup supports 2, 4, or 6 channels.`);
       const previous = mode.value === 'wled' ? readRows() : [];
       mode.value = 'wled';
-      drawRows(ins.map((x, i) => ({ name: previous[i]?.name || `Output ${i + 1}`, pin: x.pin, leds: x.len, order: x.order ?? 'GRB', ...whiteCapabilities(cfg.hw.led, x), points: previous[i]?.points || [], reverse: previous[i]?.reverse, use: previous[i]?.use })));
+      drawRows(ins.map((bus, i) => {
+        const output = previous[outputIndex(bus, previous, i)];
+        return { name: output?.name || `Output ${i + 1}`, pin: bus.pin, leds: bus.len, order: bus.order ?? 'GRB', ...whiteCapabilities(cfg.hw.led, bus), points: output?.points || [], reverse: output?.reverse, use: output?.use };
+      }));
       if (cfg.if?.ntp) { lat.value = cfg.if.ntp.lt ?? ''; lon.value = cfg.if.ntp.ln ?? ''; }
       document.getElementById('applyWled').disabled = false;
       document.getElementById('demoReset').hidden = true;
@@ -294,7 +317,7 @@
       }
       const saved = read();
       const mac = String(detected.info.mac || '').replace(/[:-]/g, '').toLowerCase();
-      const next = { ...saved, mode: 'wled', host, mac: /^[0-9a-f]{12}$/.test(mac) ? mac : null, channelCount: selectedChannels, outputs, lat: latitude, lon: longitude, timezone: localTimezone(), photo: saved.photo || '', photoSize: saved.photoSize || [2000, 1500], houseViews: saved.houseViews || {} };
+      const next = mergeSettings({ mode: 'wled', host, mac: /^[0-9a-f]{12}$/.test(mac) ? mac : null, channelCount: selectedChannels, outputs, lat: latitude, lon: longitude, timezone: localTimezone(), photo: saved.photo || '', photoSize: saved.photoSize || [2000, 1500] });
       const payload = { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(next) };
       const check = await fetch(window.TLApi('/api/settings?validate=1'), payload);
       if (!check.ok) throw new Error((await check.json().catch(() => ({}))).error || 'The controller settings could not be validated.');

@@ -4,7 +4,7 @@ A WLED lighting interface for mapping roofline and landscape lights, previewing 
 
 ## Studio firmware
 
-Download [Studio firmware 16.0.1-tls6](firmware/README.md) for the Gledopto GL-C-618WL. The firmware folder includes the OTA binary, its SHA-256 checksum, and links to the corresponding source.
+Download [Studio firmware 16.0.1-tls6](firmware/README.md) for the Gledopto GL-C-618WL Ethernet controller or a classic ESP32 Wi-Fi controller with 4 MB flash. The firmware folder includes the OTA binaries, their SHA-256 checksums, and links to the corresponding source.
 
 ## Run locally
 
