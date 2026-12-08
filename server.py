@@ -845,7 +845,9 @@ def ensure_scene_outputs(controller, sections):
     total = source_total
     for entry in registry.values():
         entry["start"] = total
-        virtual.append({**entry, "order": 0, "rgbwm": 0})
+        # BusNetwork always serializes COL_ORDER_RGB (1), ignoring the requested
+        # order. Match that value so a successful DDP setup verifies on TLS6.
+        virtual.append({**entry, "order": 1, "rgbwm": 0})
         total += entry["len"]
     if total > 10000 or len(physical) + len(virtual) > 16:
         raise ValueError("The combined scene exceeds the controller's output or LED limit.")
