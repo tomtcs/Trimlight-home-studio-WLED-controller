@@ -911,7 +911,7 @@
     let dt = Math.min(.1, (now - (last || now)) / 1000); last = now; const real = dt; if (!playing) dt = 0; dt *= rate; tReal += dt;
     const comp = renderStackInto(PS, LOOK.layers, tReal, dt, view === 'solo' ? { solo: sel } : null);
     const d = dbuf(); for (let i = 0; i < N * 3; i++) d[i] = comp[i] * 255 + .5;
-    H.drawHouse(SV, d, LOOK.bri); drawOverlay(); drawLanes(comp); drawTM(comp, dt); drawPicker(dt); drawModCurves(tReal); drawMotionCards(real);
+    H.drawHouse(SV, d, LOOK.bri, lookP()); drawOverlay(); drawLanes(comp); drawTM(comp, dt); drawPicker(dt); drawModCurves(tReal); drawMotionCards(real);
     pwAcc += dt; if (pwAcc > .05) { pwAcc = 0; samplePower(comp); }
     slowAcc += real; if (slowAcc > .25) { slowAcc = 0; drawMinis(); renderPower(); syncFw(); }
     raf = requestAnimationFrame(frame);
@@ -928,7 +928,7 @@
   const fillRange = r => r.style.setProperty('--v', ((r.value - r.min) / ((r.max - r.min) || 1) * 100) + '%');   // the app's slider style fills up to --v
   const fillRanges = el => el.querySelectorAll('input[type=range]').forEach(fillRange);
   /* ---- save / push ---- */
-  function lookP() { const L = clone(LOOK); delete L.dirty; const P = { stack: { layers: L.layers, knobs: L.knobs }, bri: L.bri, fade: L.fade }; return P; }
+  function lookP() { const L = clone(LOOK); delete L.dirty; const P = { stack: { layers: L.layers, knobs: L.knobs }, bri: L.bri, fade: L.fade, landscape: LOOK.id ? H.landscapeFor(LOOK.id) : (L.landscape || []) }; return P; }
   function save() {
     const desc = LOOK.layers.slice().reverse().map(l => l.name).join(' · ');
     LOOK.id = H.saveLook({ id: LOOK.id, name: LOOK.name || 'My look', desc, P: lookP() }); LOOK.dirty = false;
@@ -942,6 +942,7 @@
     const sec = document.getElementById('builder'); sec.innerHTML = MARKUP;
     sec.addEventListener('input', e => { if (e.target.type === 'range') fillRange(e.target); });
     SV = H.makeView($('cv'));
+    const landscapeButton = document.createElement('button'); landscapeButton.className = 'btn'; landscapeButton.textContent = 'Landscape lighting'; landscapeButton.onclick = () => H.openScene(save()); $('save').before(landscapeButton);
     $('recipes').innerHTML = Object.keys(RECIPES).map(n => '<button data-rec="' + esc(n) + '">' + esc(n) + '</button>').join('');
     $('recipes').onclick = e => { const b = e.target.closest('[data-rec]'); if (!b) return; if (LOOK && LOOK.dirty && !confirmLeave()) return; newLook(b.dataset.rec); history.replaceState(null, '', location.href.split('#')[0] + '#builder'); toast('Started from “' + b.dataset.rec + '”. Every layer is yours to change.'); };
     $('layers').addEventListener('click', e => {
@@ -1018,7 +1019,7 @@
       PORTS.forEach(p => { p.n = p.runs.reduce((a, i) => a + RUNS[i].len, 0); });
     },
     // the app's look (non-stack) → a one-layer stack, for "Open in Builder"
-    fromLook(l) { return { layers: [Object.assign(layerFromLook(l), { blend: 'cover' })], knobs: [] }; },
+    fromLook(l) { return { layers: [Object.assign(layerFromLook(l), { blend: 'cover' })], knobs: [], landscape: clone(l.P.landscape || []) }; },
     openDraft(d) { pendingDraft = d; },
     open(id) {
       mount(); active = true;

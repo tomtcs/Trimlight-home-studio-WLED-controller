@@ -5,6 +5,8 @@ on:
     paths:
       - 'deploy/proxmox/**'
       - 'server.py'
+      - 'site/**'
+      - 'tests/**'
       - 'nginx.conf'
       - '.github/workflows/test-proxmox-install.yml'
 
@@ -17,6 +19,10 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+      - name: Check application regression tests
+        run: |
+          python3 -m unittest discover -s tests -p 'test_*.py'
+          node --test tests/*.cjs
       - name: Check shell syntax
         run: |
           for file in deploy/proxmox/{create-lxc.sh,configure-ssh.sh,install.sh,update}; do

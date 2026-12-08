@@ -48,6 +48,7 @@
   /* ---------------- persistent app state (server: data/app.json) ---------------- */
   const APP = Object.assign({ userLooks: [], edits: {}, cats: [], starred: {}, deletedLooks: [], roofSections: [], master: { speed: 100, bright: 100, spacing: 0, theme: '' }, perRow: 3, previewAnimations: true, lastPush: null, history: [] }, getSync('/api/app'));
   APP.roofSections = Array.isArray(APP.roofSections) ? APP.roofSections : [];
+  APP.landscapeLooks = APP.landscapeLooks || {};
   let saveT = null, saving = Promise.resolve();
   const pending = {};
   function flushApp() {
@@ -88,7 +89,7 @@
     LOOKS = APP.userLooks.map(u => Object.assign({}, CAT.LOOKS.find(c => c.id === u.base) || {}, u, { custom: true }))
       .concat(CAT.LOOKS.filter(l => !removed.has(l.id)).map(l => Object.assign({}, l)));
     LOOKS.forEach(l => { const e = APP.edits[l.id]; if (e) { if (e.name) l.name = e.name; if (e.cats) l.cats = e.cats; } l.P = l.custom && l.P ? upgradeP(l.P) : baseP(l); });
-    BY_ID = {}; LOOKS.forEach(l => BY_ID[l.id] = l);
+    BY_ID = {}; LOOKS.forEach(l => { if (APP.landscapeLooks[l.id]) l.P.landscape = clone(APP.landscapeLooks[l.id]); BY_ID[l.id] = l; });
   }
   buildLooks();
 
@@ -249,7 +250,7 @@
       return { ...segment, bm: 0, tlsbm: bm, fe, tlc, mod };
     });
     for (let k = segs.length; k < maxSegments; k++) segs.push({ id: k, stop: 0 });
-    const body = { on: true, bri: clamp(Math.round(P.bri), 1, 255), transition: clamp(Math.round((isStack(P) && P.fade != null ? P.fade : (APP.fade?.push ?? 2)) * 10), 0, 6000), pl: -1, lor: 0, mainseg: 0, seg: segs };
+    const body = { _scene: P.landscape || [], on: true, bri: clamp(Math.round(P.bri), 1, 255), transition: clamp(Math.round((isStack(P) && P.fade != null ? P.fade : (APP.fade?.push ?? 2)) * 10), 0, 6000), pl: -1, lor: 0, mainseg: 0, seg: segs };
     if (palKey) body._palKey = palKey;   // remembered so the schedule's palettes are never evicted (WLED ignores the field)
     return body;
   }
@@ -262,7 +263,7 @@
     return !needsStudio || hasStudioEffects();
   }
   const sameP = (a, b) => !!a && !!b && JSON.stringify(norm(a)) === JSON.stringify(norm(b));
-  const norm = P => ({ fx: P.fx, sx: P.sx, ix: P.ix, c1: P.c1, c2: P.c2, c3: P.c3, o1: !!P.o1, o2: !!P.o2, o3: !!P.o3, pal: P.pal, col: (P.col || []).map(c => c.slice(0, 3).map(Math.round)), spc: P.spc || 0, rev: !!P.rev, mi: !!P.mi, slow: P.slow || 1, bri: Math.round(P.bri), mycol: !!P.mycol, colors: P.colors || null, blend: !!P.blend, rep: P.rep || 1, cmode: P.cmode || null, seq: P.seq || null, parts: P.parts ? P.parts.map(pt => [pt.start, pt.stop, pt.look, pt.dir || 'n', pt.speed || 1, pt.white || 0]) : null });
+  const norm = P => ({ fx: P.fx, sx: P.sx, ix: P.ix, c1: P.c1, c2: P.c2, c3: P.c3, o1: !!P.o1, o2: !!P.o2, o3: !!P.o3, pal: P.pal, col: (P.col || []).map(c => c.slice(0, 3).map(Math.round)), spc: P.spc || 0, rev: !!P.rev, mi: !!P.mi, slow: P.slow || 1, bri: Math.round(P.bri), mycol: !!P.mycol, colors: P.colors || null, blend: !!P.blend, rep: P.rep || 1, cmode: P.cmode || null, seq: P.seq || null, landscape: P.landscape || [], parts: P.parts ? P.parts.map(pt => [pt.start, pt.stop, pt.look, pt.dir || 'n', pt.speed || 1, pt.white || 0]) : null });
   // does the roof still run what we last pushed? (someone may have changed it from the WLED app)
   // does the roof run these settings? (compares the controller's live state with a look's push settings)
   function stateMatches(P, { matchBrightness = true } = {}) {
@@ -337,10 +338,11 @@
     if (!canPush(P)) throw new Error(WL.info ? 'This look uses layers or effects the controller does not advertise. Use one standard WLED effect layer, or add controller support for those features.' : 'The controller is offline.');
     const look = BY_ID[id];
     const body = wledBody(P); await flushPalettes();
-    const expected = body.seg.filter(s => s.stop > s.start);
+    let expected = body.seg.filter(s => s.stop > s.start);
     const response = await fetch(window.TLApi('/api/controller/push'), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...body, seg: expected, name: 'Studio · ' + (look?.name || 'look') }) });
     const result = await response.json().catch(() => null);
     if (!response.ok || !result?.state) throw new Error(result?.error || 'Could not apply the look (HTTP ' + response.status + ').');
+    expected = result.expected || expected;
     const applied = result.state, actual = (applied.seg || []).filter(s => s.stop > s.start);
     const segmentsMatch = expected.length === actual.length && expected.every(s => actual.some(a => segmentMatches(s, a)));
     if (!applied.on || applied.bri !== body.bri || !segmentsMatch) throw new Error('WLED did not apply the requested segments (sent ' + expected.length + ', controller reports ' + actual.length + '). Check the controller response and LED output settings.');
@@ -363,6 +365,7 @@
     return { volume: clamp(v, 0, 255), peak: beat < 0.06, fft };
   }
   function renderLook(v, P, nowMs) {
+    v.scene = P.landscape || [];
     // returns Uint8Array N*3 for this view
     if (isStack(P)) return TLB.render(v, P, nowMs);
     if (isSec(P)) {   // one engine instance per part, written into its bulb range (like the controller's segments)
@@ -520,7 +523,8 @@
     }
     return o;
   }
-  function drawHouse(v, buf, bri) {
+  function drawHouse(v, buf, bri, P) {
+    if (P) v.scene = P.landscape || [];
     buf = outStage(buf);
     if (!v.cw || !v.plate) { if (!v.resize()) return; }
     if (!v.plate) buildPlate(v);
@@ -529,11 +533,13 @@
     if (!buf) { v.dirty = false; return; }
     const r0 = Math.max(1.1, 3.8 * k * sz), R = Math.max(5, 22 * k * sz), WR = Math.max(8, 46 * k * sz), gb = 0.35 + 0.65 * (bri ?? 255) / 255;
     ctx.globalCompositeOperation = 'lighter';
-    for (let i = 0; i < N; i++) {
-      const r = buf[i * 3], gg = buf[i * 3 + 1], b = buf[i * 3 + 2], m = Math.max(r, gg, b);
-      if (m < 4 || !isMapped(LEDS[i])) continue;
+    const landscape = window.TLScenes?.preview(v.scene || [], window.TLSettings.read().previewSide || 'front', W, H) || [];
+    for (let i = 0; i < N + landscape.length; i++) {
+      const led = i < N ? LEDS[i] : landscape[i - N], source = i < N ? i : led.source;
+      const r = buf[source * 3], gg = buf[source * 3 + 1], b = buf[source * 3 + 2], m = Math.max(r, gg, b);
+      if (m < 4 || !isMapped(led)) continue;
       const a = (m / 255) * gb, s = 255 / m, cr = r * s | 0, cg = gg * s | 0, cb = b * s | 0, cs = cr + ',' + cg + ',' + cb;
-      const x = LEDS[i].x * k + v.ox, y = LEDS[i].y * k + v.oy;
+      const x = led.x * k + v.ox, y = led.y * k + v.oy;
       const g1 = ctx.createRadialGradient(x, y, 0, x, y, R);
       g1.addColorStop(0, 'rgba(' + cs + ',' + (0.62 * a).toFixed(3) + ')'); g1.addColorStop(0.3, 'rgba(' + cs + ',' + (0.2 * a).toFixed(3) + ')'); g1.addColorStop(1, 'rgba(' + cs + ',0)');
       ctx.fillStyle = g1; ctx.fillRect(x - R, y - R, R * 2, R * 2);
@@ -588,7 +594,7 @@
       '<button class="star' + (st ? ' on' : '') + '" title="Add to Saved looks" data-act="star">' + (st ? '★' : '☆') + '</button>' +
       '<button class="del-look" data-act="delete" title="Remove this look from the library" aria-label="Remove ' + esc(l.name) + '">Delete</button>' +
       '<button class="qpush" data-act="push">▶ Push</button></div>' +
-      '<div class="meta"><div><div class="nm">' + esc(l.name) + '<button class="rnb" data-act="rename" title="Rename">✎</button>' + (l.cats.includes('mic') ? '<span class="mic">needs mic</span>' : '') + (l.flash ? '<span class="mic" title="Fast flashing">⚡ flashes</span>' : '') + '</div><div class="mood">' + esc(l.desc || '') + '</div></div>' +
+      '<div class="meta"><div><div class="nm">' + esc(l.name) + '<button class="rnb" data-act="rename" title="Rename">✎</button>' + (l.cats.includes('mic') ? '<span class="mic">needs mic</span>' : '') + (l.flash ? '<span class="mic" title="Fast flashing">⚡ flashes</span>' : '') + '</div><div class="mood">' + esc(l.desc || '') + '</div><button class="scene-button" data-act="landscape">Landscape lighting</button></div>' +
       '<div class="sw">' + cardSwatches(applyMaster(l.P)) + '</div></div></article>';
   }
   function cardSwatches(P) {   // what the card's animation actually uses: its own colors, or the palette strip for palette looks
@@ -658,12 +664,14 @@
   $('nav').addEventListener('click', e => { const b = e.target.closest('button[data-sec]'); if (!b) return; state.sec = b.dataset.sec; state.q = ''; $('q').value = ''; renderNav(); renderGallery(); });
   $('q').addEventListener('input', function () { state.q = this.value; renderGallery(); });
   document.addEventListener('keydown', e => {
+    if (document.querySelector('dialog[open]')) return;
     if (e.key === '/' && state.route === 'gallery' && document.activeElement !== $('q')) { e.preventDefault(); $('q').focus(); }
     if (e.key === 'Escape') { if ($('themePop')?.classList.contains('on') || $('catPop')?.classList.contains('on')) return; if (state.full) setFull(false); else if (state.route === 'edit' && document.activeElement.tagName !== 'INPUT') goLibrary(); }
   });
   $('groups').addEventListener('click', e => {
     const card = e.target.closest('.card'); if (!card || e.target.closest('input.rn')) return;
     const id = card.dataset.id, look = BY_ID[id], act = e.target.closest('[data-act]');
+    if (act?.dataset.act === 'landscape') { e.stopPropagation(); openScene(id); return; }
     if (act?.dataset.act === 'rename') { e.stopPropagation(); startRename(card.querySelector('.nm'), id); return; }
     if (act?.dataset.act === 'delete') { e.stopPropagation(); deleteLook(id); return; }
     if (act?.dataset.act === 'star') {
@@ -803,11 +811,12 @@
       else if (c.type === 'bulbs') { body = bulbsHTML(P); const L = P.seq.reduce((a, e) => a + e.n, 0) || 1; word = L + '-bulb pattern · repeats ~' + Math.round(N / L) + '×'; }
       return '<div class="ctl"><div class="cl"><label>' + (c.type === 'check' ? '' : esc(c.label)) + '</label><span class="val" id="val' + i + '">' + esc(word) + '</span></div>' + body + '</div>';
     }).join('');
-    html += '<button class="reset" id="resetBtn">Reset to the original ' + esc(look.name) + '</button>';
+    html += '<button type="button" class="btn" id="editLandscape">Landscape lighting</button><button class="reset" id="resetBtn">Reset to the original ' + esc(look.name) + '</button>';
     const adj = [M.spacing && 'every ' + (M.spacing === 1 ? 'bulb' : M.spacing === 2 ? '2nd bulb' : M.spacing + 'th bulb')].filter(Boolean);
     if (M.theme && themeCols(M.theme)) html = '<p class="adjnote">Master colors “' + esc(M.theme) + '” recolor looks in the Library, but not here: this look plays the colors below.</p>' + html;
     if (adj.length) html = '<p class="adjnote">Gallery setting on: ' + esc(adj.join(', ')) + ' — the preview and roof use it for every look.</p>' + html;
     $('ctrls').innerHTML = html; $('ctrls').querySelectorAll('input[type=range]').forEach(rangeFill);
+    $('editLandscape').onclick = () => openScene(state.edit.id);
     renderAITweak();
   }
   function rangeWord(c, v) { return c.word(v); }
@@ -1738,6 +1747,7 @@
     try { saveSection(); toast('Saved “' + SD.name + '” to Saved looks', 'var(--accent)'); }
     catch (err) { toast(err.message, 'var(--warn)'); }
   };
+  const secLandscape = document.createElement('button'); secLandscape.className = 'btn'; secLandscape.textContent = 'Landscape lighting'; secLandscape.onclick = () => openScene(saveSection()); $('secSave').before(secLandscape);
   $('secPush').onclick = async () => { try { const id = saveSection(); await pushToHouse(applyMaster(BY_ID[id].P), id, BY_ID[id].P); toast(SD.name + ' is fading onto the house'); } catch (err) { toast('Push failed: ' + err.message, 'var(--warn)'); } };
 
   /* ======================= ▶ playlists (stored + played by the controller) ======================= */
@@ -2172,7 +2182,30 @@
   function openBuilder(id) { if (!TLB) return toast('Builder didn’t load', 'var(--warn)'); showRoute('builder'); TLB.open(id); }
   const TLS = window.TLSimple;
   function openSimple(id) { if (!TLS) return toast('Builder didn’t load', 'var(--warn)'); showRoute('simple'); TLS.open(id); }
+  async function openScene(id) {
+    const look = BY_ID[id];
+    if (!look || !window.TLScenes) return;
+    const sources = [{ name: 'Whole house', start: 0, stop: N }, ...APP.roofSections, ...RUNS];
+    await window.TLScenes.open({
+      name: look.name, bindings: look.P.landscape || [],
+      sources: sources.filter(source => Number.isInteger(source.start) && Number.isInteger(source.stop) && source.start >= 0 && source.stop <= N && source.stop > source.start),
+      save: async bindings => {
+        await flushApp();
+        const response = await fetch(window.TLApi('/api/scene/look'), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ look: id, bindings }) });
+        if (!response.ok) throw new Error('Could not save landscape lighting for this look.');
+        APP.landscapeLooks = (await response.json()).landscapeLooks;
+        look.P.landscape = clone(bindings);
+        if (state.edit?.id === id) { state.edit.P.landscape = clone(bindings); changed(); }
+        if (SD?.id === id) SD.P.landscape = clone(bindings);
+        renderGallery(true);
+        await refreshScheduleBodies();
+        toast('Landscape lighting saved with ' + look.name);
+      },
+    });
+  }
+
   const BHOST = {
+    openScene, landscapeFor: id => clone(APP.landscapeLooks[id] || BY_ID[id]?.P.landscape || []),
     FXL, N, runs: () => RUNS, leds: () => LEDS, sections: () => [...APP.roofSections, ...landscapeSections],
     loadDraft: () => APP.builderDraft, saveDraft: draft => { APP.builderDraft = draft; save(['builderDraft']); },
     fxdata: fx => WL.fxdata[fx], fxName: fx => WL.effects[fx], isAudio: fx => fxMeta(fx).audio,
@@ -2189,6 +2222,7 @@
     fwLayers: hasStudioEffects, canPush, fwVer: () => WL.info?.ver || '', fps: () => WL.info?.leds?.fps, ledConfig: () => WL.ledConfig,
     toast, goLibrary, makeView: cv => makeView(cv, CROP_STAGE, 1, 2), drawHouse,
     saveLook({ id, name, desc, P, cats }) {
+      P = { ...P, landscape: clone(APP.landscapeLooks[id] || P.landscape || BY_ID[id]?.P.landscape || []) };
       const u = id && APP.userLooks.find(x => x.id === id);
       if (u) { Object.assign(u, { name, desc, P: clone(P) }, cats ? { cats: cats.slice() } : {}); delete u.fromSimple; }
       else { id = 'stack-' + Date.now().toString(36); APP.userLooks.unshift({ id, name, cats: cats ? cats.slice() : ['mine'], desc, P: clone(P) }); }
