@@ -14,6 +14,10 @@
     const mode = globalMode === 255 ? (bus.rgbwm ?? 0) : globalMode;
     return { rgbw: RGBW_BUS_TYPES.has(bus.type), manualWhite: mode === 0 || mode === 3 };
   }
+  function sceneBus(bus) {
+    return Object.values(window.TL_SERVER_STATE?.sceneOutputs || {}).some(output =>
+      output.type === bus.type && JSON.stringify(output.pin) === JSON.stringify(bus.pin));
+  }
   const DEFAULT_NAMES = ['Front gable', 'Main eave', 'Garage edge', 'Lower eave', 'Porch line', 'Side eave'];
   const clone = x => JSON.parse(JSON.stringify(x));
   const localTimezone = () => Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
@@ -244,7 +248,9 @@
       if (!siRes.ok || !cfgRes.ok) throw new Error(`WLED returned HTTP ${siRes.status || cfgRes.status}.`);
       const si = await siRes.json(), cfg = await cfgRes.json(), info = si.info || {};
       if (hostOf(addr.value) !== host) throw new Error('The address changed. Test the current address.');
-      const ins = cfg.hw?.led?.ins || [];
+      const scene = await fetch(window.TLApi('/api/scene/catalog'), { cache: 'no-store' }).then(response => response.ok ? response.json() : null).catch(() => null);
+      if (scene && window.TL_SERVER_STATE) window.TL_SERVER_STATE.sceneOutputs = scene.outputs;
+      const ins = (cfg.hw?.led?.ins || []).filter(bus => !sceneBus(bus));
       if (!ins.length) throw new Error('WLED responded, but no LED outputs were found in /json/cfg.');
       if (ins.length > 6) throw new Error(`WLED reports ${ins.length} outputs; this setup supports 2, 4, or 6 channels.`);
       const previous = mode.value === 'wled' ? readRows() : [];
@@ -296,10 +302,10 @@
     try {
       const cfgRes = await fetch(`http://${host}/json/cfg`, { cache: 'no-store' });
       if (!cfgRes.ok) throw new Error(`WLED returned HTTP ${cfgRes.status}.`);
-      const cfg = await cfgRes.json(), ins = cfg.hw?.led?.ins;
+      const cfg = await cfgRes.json(), ins = cfg.hw?.led?.ins?.filter(bus => !sceneBus(bus));
       if (!Array.isArray(ins) || ins.length !== outputs.length) throw new Error('The number of rows must match the outputs WLED currently reports. Test the connection again to reload them.');
       const detected = window.__TLWLED_TEST;
-      if (!detected || detected.host !== host || JSON.stringify(ins.map(bus => bus.pin)) !== JSON.stringify(detected.cfg.hw.led.ins.map(bus => bus.pin))) {
+      if (!detected || detected.host !== host || JSON.stringify(ins.map(bus => bus.pin)) !== JSON.stringify(detected.cfg.hw.led.ins.filter(bus => !sceneBus(bus)).map(bus => bus.pin))) {
         throw new Error('Test this controller again to confirm its configured outputs.');
       }
       let start = 0, changed = false;
@@ -309,6 +315,7 @@
         if (ins[i].start !== start || ins[i].len !== o.leds || ins[i].order !== order) changed = true;
         ins[i].start = start; ins[i].len = o.leds; ins[i].order = order; start += o.leds;
       });
+      cfg.hw.led.ins.filter(sceneBus).forEach(bus => { if (bus.start !== start) changed = true; bus.start = start; start += bus.len; });
       cfg.hw.led.total = start;
       if (latitude !== null && longitude !== null) {
         cfg.if = cfg.if || {}; cfg.if.ntp = cfg.if.ntp || {};

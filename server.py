@@ -219,9 +219,11 @@ SEGMENT_FIELDS = {"id", "start", "stop", "grp", "spc", "of", "on", "frz", "bri",
 PLAYLIST_FIELDS = {"ps", "dur", "transition", "repeat", "end", "r"}
 
 
-def preset_command(body, name):
+def preset_command(body, name, *, controller=None):
     if not isinstance(body, dict):
         raise ValueError("Missing WLED preset command.")
+    if controller is not None:
+        body = scene_body(controller, body)
     command = {key: value for key, value in body.items() if key in PRESET_FIELDS}
     if "seg" in command:
         segments = command["seg"]
@@ -300,7 +302,7 @@ def preset_matches(stored, expected, *, legacy=False):
 def make_schedule_fingerprint(host, selection):
     body = selection["body"]
     command = preset_command(body, "Studio · " + selection["name"]) if body is not None else None
-    return json.dumps([host, selection["slot"], command], sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return json.dumps([host, selection["slot"], command, (body or {}).get("_scene", [])], sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
 def stored_preset(base, slot):
@@ -402,14 +404,14 @@ def scheduler_status_for(settings, enabled, runtime):
     return runtime.update(**fields)
 
 
-def apply_scheduled_preset(host, selection):
+def apply_scheduled_preset(host, selection, controller=PRIMARY):
     base = wled_base(host)
     info = wled_json(base, "/json/info")
-    command = preset_command(selection["body"], "Studio · " + selection["name"])
+    command = preset_command(selection["body"], "Studio · " + selection["name"], controller=controller)
     return store_wled_preset(base, selection["slot"], command, info.get("studioPresetStore") is True)
 
 
-def auxiliary_presets(schedule):
+def auxiliary_presets(schedule, controller=None):
     entries = schedule.get("auxiliaryPresets", [])
     if not isinstance(entries, list) or len(entries) > 41:
         raise ValueError("Invalid calendar preset list.")
@@ -417,7 +419,7 @@ def auxiliary_presets(schedule):
     for entry in entries:
         if not isinstance(entry, dict) or type(entry.get("slot")) is not int or entry["slot"] not in {*range(200, 240), 241}:
             raise ValueError("Invalid calendar preset slot.")
-        commands[entry["slot"]] = preset_command(entry.get("body"), entry.get("name", "Studio look"))
+        commands[entry["slot"]] = preset_command(entry.get("body"), entry.get("name", "Studio look"), controller=controller)
     return commands
 
 
@@ -490,7 +492,7 @@ def scheduler_tick(controller=PRIMARY):
                 runtime.update(state="ready", message="No automatic evening preset is scheduled.", program=None, date=selection["date"])
                 return
             host = settings["host"]
-            auxiliary = auxiliary_presets(schedule)
+            auxiliary = auxiliary_presets(schedule, controller)
             auxiliary_key = json.dumps([host, auxiliary], sort_keys=True, ensure_ascii=False)
             evening_key = make_schedule_fingerprint(host, selection)
             fingerprint = (evening_key, auxiliary_key)
@@ -506,7 +508,7 @@ def scheduler_tick(controller=PRIMARY):
                 info = wled_json(base, "/json/info")
                 store_preset_batch(base, auxiliary, info.get("studioPresetStore") is True)
             runtime.auxiliary_key = auxiliary_key
-            changed = evening_key != runtime.last_key and apply_scheduled_preset(host, selection)
+            changed = evening_key != runtime.last_key and apply_scheduled_preset(host, selection, controller)
             runtime.last_key = evening_key
             runtime.retry_at = 0
             runtime.retry_delay = 30
@@ -762,6 +764,219 @@ def control_landscape(settings, request):
     return {"ok": True}
 
 
+def scene_catalog(conn, controller):
+    sections = []
+    for target, label in controller_profiles(conn).items():
+        if target == controller:
+            continue
+        settings = read_state(conn, controller_key(target, "settings")) or {}
+        if settings.get("mode") != "wled":
+            continue
+        offsets, total = [], 0
+        for output in settings.get("outputs", []):
+            offsets.append(total)
+            total += output["leds"]
+        mapped = set()
+        for side, view in settings.get("houseViews", {}).items():
+            for line in view.get("lines", []):
+                output = line.get("output", 0) - 1
+                if line.get("kind") != "landscape" or not 0 <= output < len(offsets):
+                    continue
+                if not 1 <= line.get("first", 0) <= line.get("last", 0) <= settings["outputs"][output]["leds"]:
+                    continue
+                mapped.add(output)
+                sections.append({"id": f'{target}:{side}:{line["id"]}', "controller": target,
+                                 "controllerName": label, "name": line["name"], "side": side,
+                                 "start": offsets[output] + line["first"] - 1,
+                                 "stop": offsets[output] + line["last"], "points": line["points"],
+                                 "wireSegments": line.get("wireSegments", []), "total": total})
+        for index, output in enumerate(settings.get("outputs", [])):
+            if index not in mapped:
+                sections.append({"id": f"{target}:output:{index + 1}", "controller": target,
+                                 "controllerName": label, "name": output.get("name", f"Output {index + 1}"),
+                                 "side": "", "start": offsets[index], "stop": offsets[index] + output["leds"],
+                                 "points": [], "wireSegments": [], "total": total})
+    return sections
+
+
+def ensure_scene_outputs(controller, sections):
+    """Create DDP outputs on the rendering controller without changing physical GPIOs."""
+    with database() as conn:
+        settings = read_state(conn, controller_key(controller, "settings")) or {}
+        registry = read_state(conn, controller_key(controller, "scene_outputs")) or {}
+        targets = {section["controller"] for section in sections}
+        profiles = controller_profiles(conn)
+        for other in profiles:
+            other_outputs = read_state(conn, controller_key(other, "scene_outputs")) or {}
+            if controller in other_outputs or other != controller and targets.intersection(other_outputs):
+                raise ValueError("A landscape controller can stream from one house controller. Remove its existing stream link first.")
+        target_settings = {target: read_state(conn, controller_key(target, "settings")) or {} for target in targets}
+        if any(read_state(conn, controller_key(target, "scene_outputs")) for target in targets):
+            raise ValueError("Choose a landscape controller that is not streaming to another controller.")
+    base = wled_base(settings.get("host", ""))
+    config = wled_json(base, "/json/cfg")
+    buses = config.get("hw", {}).get("led", {}).get("ins", [])
+    managed = {(entry["type"], tuple(entry["pin"])) for entry in registry.values()}
+    physical = [bus for bus in buses if (bus.get("type"), tuple(bus.get("pin", []))) not in managed]
+    source_total = sum(output["leds"] for output in settings.get("outputs", []))
+    if not physical or max(bus.get("start", 0) + bus.get("len", 0) for bus in physical) != source_total:
+        raise ValueError("Test and save the house controller's outputs before adding landscape lighting.")
+    receivers = []
+    for target in sorted(targets):
+        remote = target_settings[target]
+        remote_base = wled_base(remote.get("host", ""))
+        address = urlsplit(remote_base).hostname
+        try:
+            addresses = socket.getaddrinfo(address, 80, socket.AF_INET, socket.SOCK_DGRAM)
+        except OSError as exc:
+            raise ValueError(f'Could not resolve {profiles[target]} to a local IPv4 address.') from exc
+        pin = list(ipaddress.IPv4Address(addresses[0][4][0]).packed)
+        remote_config = wled_json(remote_base, "/json/cfg")
+        remote_buses = remote_config.get("hw", {}).get("led", {}).get("ins", [])
+        total = sum(output["leds"] for output in remote.get("outputs", []))
+        if not remote_buses or max(bus.get("start", 0) + bus.get("len", 0) for bus in remote_buses) != total:
+            raise ValueError(f'Test and save the outputs for {profiles[target]} before using it in a combined look.')
+        if any(bus.get("type", 0) & 127 >= 80 for bus in remote_buses):
+            raise ValueError("Landscape receivers must use physical LED outputs.")
+        kind = 88 if any(bus.get("type", 0) & 127 in RGBW_BUS_TYPES for bus in remote_buses) else 80
+        registry[target] = {"type": kind, "pin": pin, "len": total}
+        receivers.append((remote_base, remote_config))
+    virtual = []
+    total = source_total
+    for entry in registry.values():
+        entry["start"] = total
+        virtual.append({**entry, "order": 0, "rgbwm": 0})
+        total += entry["len"]
+    if total > 10000 or len(physical) + len(virtual) > 16:
+        raise ValueError("The combined scene exceeds the controller's output or LED limit.")
+    # Persist the intended topology before the write so a lost acknowledgement is recoverable.
+    with database() as conn:
+        write_state(conn, controller_key(controller, "scene_outputs"), registry)
+    for remote_base, remote_config in receivers:
+        wanted = {"en": True, "mso": False, "maxbri": True, "offset": 0}
+        current = remote_config.get("if", {}).get("live", {})
+        if any(current.get(key) != value for key, value in wanted.items()):
+            wled_json(remote_base, "/json/cfg", {"if": {"live": wanted}})
+        if wled_json(remote_base, "/json/state").get("lor", 0):
+            wled_json(remote_base, "/json/state", {"lor": 0})
+    desired = physical + virtual
+    bus_fields = ("type", "pin", "len", "start", "order", "rgbwm")
+    comparable = lambda entries: [[bus.get(key, 0) for key in bus_fields] for bus in entries]
+    if comparable(buses) != comparable(desired):
+        wled_json(base, "/json/cfg", {"hw": {"led": {"ins": desired, "total": total}}})
+        for attempt in range(20):
+            try:
+                actual = wled_json(base, "/json/cfg").get("hw", {}).get("led", {}).get("ins", [])
+            except ValueError:
+                actual = []
+            if comparable(actual) == comparable(desired):
+                break
+            time.sleep(0.25)
+        else:
+            raise ValueError("WLED did not retain the landscape streaming outputs. Apply the look again after reconnecting.")
+    return registry
+
+
+def scene_body(controller, body):
+    bindings = body.get("_scene", [])
+    if not isinstance(bindings, list) or len(bindings) > 40:
+        raise ValueError("A look can include up to 40 landscape sections.")
+    with database() as conn:
+        registry = read_state(conn, controller_key(controller, "scene_outputs")) or {}
+        settings = read_state(conn, controller_key(controller, "settings")) or {}
+        catalog = {section["id"]: section for section in scene_catalog(conn, controller)} if bindings else {}
+    if not bindings and not registry or "seg" not in body:
+        return body
+    total = sum(output["leds"] for output in settings.get("outputs", []))
+    selected, occupied = [], {}
+    for binding in bindings:
+        if not isinstance(binding, dict) or binding.get("section") not in catalog:
+            raise ValueError("A selected landscape section was removed. Open Landscape lighting and update this look.")
+        first, last = binding.get("sourceStart"), binding.get("sourceStop")
+        if type(first) is not int or type(last) is not int or not 0 <= first < last <= total:
+            raise ValueError("Choose a valid house section to match the landscape lighting.")
+        section = catalog[binding["section"]]
+        ranges = occupied.setdefault(section["controller"], [])
+        if any(section["start"] < end and section["stop"] > start for start, end in ranges):
+            raise ValueError("Selected landscape sections overlap.")
+        ranges.append((section["start"], section["stop"]))
+        selected.append((binding, section))
+    registry = json.loads(json.dumps(registry))
+    for target in sorted({section["controller"] for _, section in selected}):
+        registry.setdefault(target, {})["len"] = next(section["total"] for _, section in selected if section["controller"] == target)
+    end = total
+    for entry in registry.values():
+        entry["start"] = end
+        end += entry["len"]
+    source = [dict(segment) for segment in body["seg"] if segment.get("stop", 0) > segment.get("start", 0)]
+    if any(type(segment.get("start")) is not int or type(segment.get("stop")) is not int
+           or not 0 <= segment["start"] < segment["stop"] <= total for segment in source):
+        raise ValueError("The house look has invalid source segment bounds.")
+    segments = source.copy()
+    for entry in registry.values():
+        segments.append({"start": entry["start"], "stop": entry["start"] + entry["len"],
+                         "fx": 0, "pal": 0, "col": [[0, 0, 0], [0, 0, 0], [0, 0, 0]],
+                         "grp": 1, "spc": 0, "of": 0, "rev": False, "mi": False, "frz": False,
+                         "bm": 0, "on": True, "bri": 255, "n": "Landscape background"})
+    for binding, section in selected:
+        first, last = binding["sourceStart"], binding["sourceStop"]
+        start = registry[section["controller"]]["start"] + section["start"]
+        scale = (section["stop"] - section["start"]) / (last - first)
+        for segment in source:
+            left, right = max(first, segment["start"]), min(last, segment["stop"])
+            a, b = start + math.floor((left - first) * scale), start + math.floor((right - first) * scale)
+            if left >= right or a >= b:
+                continue
+            mapped = {**segment, "start": a, "stop": b, "n": section["name"][:30]}
+            if segment.get("spc", 0):
+                # Sample the same lit groups as the source instead of collapsing its repeat gaps.
+                group, spacing = segment.get("grp", 1), segment["spc"]
+                run = None
+                for pixel in range(a, b + 1):
+                    sample = first + min(last - first - 1, math.floor((pixel - start + 0.5) / scale))
+                    position = segment["stop"] - 1 - sample if segment.get("rev") else sample - segment["start"]
+                    lit = pixel < b and (position + segment.get("of", 0)) % (group + spacing) < group
+                    if lit and run is None:
+                        run = pixel
+                    if not lit and run is not None:
+                        segments.append({**mapped, "start": run, "stop": pixel, "grp": 1, "spc": 0, "of": 0})
+                        run = None
+                continue
+            for key, minimum in (("grp", 1), ("spc", 0), ("of", 0), ("fe", 0)):
+                if key in mapped:
+                    mapped[key] = max(minimum, round(mapped[key] * scale))
+            segments.append(mapped)
+    if len(segments) > 32:
+        raise ValueError("The combined look exceeds 32 segments. Select fewer landscape sections or simplify its layers.")
+    if selected or registry:
+        ensure_scene_outputs(controller, [section for _, section in selected])
+    segments = [{**segment, "id": index} for index, segment in enumerate(segments)]
+    segments.extend({"id": index, "stop": 0} for index in range(len(segments), 32))
+    return {**body, "seg": segments}
+
+
+def disconnect_scene(controller):
+    with database() as conn:
+        settings = read_state(conn, controller_key(controller, "settings")) or {}
+        registry = read_state(conn, controller_key(controller, "scene_outputs")) or {}
+    if not registry:
+        return
+    base = wled_base(settings.get("host", ""))
+    config = wled_json(base, "/json/cfg")
+    managed = {(entry["type"], tuple(entry["pin"])) for entry in registry.values()}
+    buses = [bus for bus in config["hw"]["led"]["ins"] if (bus.get("type"), tuple(bus.get("pin", []))) not in managed]
+    total = max((bus.get("start", 0) + bus.get("len", 0) for bus in buses), default=0)
+    wled_json(base, "/json/cfg", {"hw": {"led": {"ins": buses, "total": total}}})
+    actual = wled_json(base, "/json/cfg").get("hw", {}).get("led", {}).get("ins", [])
+    if any((bus.get("type"), tuple(bus.get("pin", []))) in managed for bus in actual):
+        raise ValueError("WLED did not disconnect the landscape outputs. Try again after reconnecting.")
+    with database() as conn:
+        write_state(conn, controller_key(controller, "scene_outputs"), {})
+        # Stop the service from immediately recreating a link. Saved combined looks can reconnect it.
+        write_state(conn, controller_key(controller, "scheduler_enabled"), False)
+        scheduler_runtime(controller).reset()
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "TrimlightStudioAPI/1.0"
 
@@ -783,7 +998,10 @@ class Handler(BaseHTTPRequestHandler):
             app = read_state(conn, controller_key(controller, "app"))
             settings = read_state(conn, controller_key(controller, "settings"))
             profiles = controller_profiles(conn)
+            scene_sections = scene_catalog(conn, controller)
+            scene_outputs = read_state(conn, controller_key(controller, "scene_outputs")) or {}
         state = {"app": app, "settings": settings, "has_app": app is not None,
+                 "sceneSections": scene_sections, "sceneOutputs": scene_outputs,
                  "has_settings": settings is not None, "controller": controller, "controllers": profiles}
         payload = json.dumps(state, ensure_ascii=False, separators=(",", ":")).replace("<", "\\u003c").replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
         raw = ("window.TL_SERVER_STATE=" + payload + ";\n").encode("utf-8")
@@ -810,6 +1028,13 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/bootstrap.js":
                 self.send_bootstrap()
                 return
+            if path == "/api/scene/catalog":
+                with database() as conn:
+                    controller = controller_id(conn, self.path)
+                    result = {"sections": scene_catalog(conn, controller),
+                              "outputs": read_state(conn, controller_key(controller, "scene_outputs")) or {}}
+                self.send_json(result)
+                return
             if path in ("/api/app", "/api/settings", "/api/scheduler/status"):
                 lock = SCHEDULE_WRITE_LOCK if path == "/api/scheduler/status" else nullcontext()
                 with lock, database() as conn:
@@ -830,7 +1055,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = urlsplit(self.path).path
-        if path not in ("/api/app", "/api/settings", "/api/restore", "/api/schedule/apply", "/api/schedule/save", "/api/scheduler/status", "/api/controller/presets", "/api/controller/push", "/api/controllers", "/api/controller/landscape"):
+        if path not in ("/api/app", "/api/settings", "/api/restore", "/api/schedule/apply", "/api/schedule/save", "/api/scheduler/status", "/api/controller/presets", "/api/controller/push", "/api/controllers", "/api/controller/landscape", "/api/scene/disconnect", "/api/scene/look"):
             self.send_json({"ok": False, "error": "Not found"}, 404)
             return
         try:
@@ -870,6 +1095,32 @@ class Handler(BaseHTTPRequestHandler):
                     status = scheduler_status_for(settings, incoming["enabled"], runtime)
                 self.send_json(status)
                 return
+            if path == "/api/scene/look":
+                if not isinstance(incoming, dict) or not isinstance(incoming.get("look"), str) or not 1 <= len(incoming["look"]) <= 128:
+                    raise ValueError("Choose an existing look.")
+                bindings = incoming.get("bindings")
+                if not isinstance(bindings, list) or len(bindings) > 40:
+                    raise ValueError("A look can include up to 40 landscape sections.")
+                with SCHEDULE_WRITE_LOCK, database() as conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    settings = read_state(conn, settings_key) or DEFAULT_SETTINGS
+                    total = sum(output["leds"] for output in settings.get("outputs", []))
+                    available = {section["id"] for section in scene_catalog(conn, controller)}
+                    for binding in bindings:
+                        if (not isinstance(binding, dict) or binding.get("section") not in available
+                            or type(binding.get("sourceStart")) is not int or type(binding.get("sourceStop")) is not int
+                            or not 0 <= binding["sourceStart"] < binding["sourceStop"] <= total):
+                            raise ValueError("Choose an available landscape section and a valid house bulb range.")
+                    app = read_state(conn, app_key) or {}
+                    app.setdefault("landscapeLooks", {})[incoming["look"]] = bindings
+                    write_state(conn, app_key, app)
+                self.send_json({"ok": True, "landscapeLooks": app["landscapeLooks"]})
+                return
+            if path == "/api/scene/disconnect":
+                with SCHEDULE_WRITE_LOCK:
+                    disconnect_scene(controller)
+                self.send_json({"ok": True})
+                return
             if path == "/api/controller/landscape":
                 with SCHEDULE_WRITE_LOCK:
                     with database() as conn:
@@ -892,7 +1143,7 @@ class Handler(BaseHTTPRequestHandler):
                         raise ValueError("Save a WLED controller address in Wiring & setup first.")
                     host = settings["host"]
                     if path == "/api/controller/push":
-                        command = preset_command(incoming, "")
+                        command = preset_command(incoming, "", controller=controller)
                         command.pop("n")
                         if not command.get("seg"):
                             raise ValueError("Missing WLED look segments.")
@@ -904,11 +1155,12 @@ class Handler(BaseHTTPRequestHandler):
                         result = {"ok": True, "state": wled_json(base, "/json/state")}
                         active = [segment for segment in result["state"].get("seg", []) if segment.get("stop", 0) > segment.get("start", 0)]
                         expected = [segment for segment in command["seg"] if segment.get("stop", 0) > segment.get("start", 0)]
+                        result["expected"] = expected
                         if result["state"].get("on") == command.get("on") and result["state"].get("bri") == command.get("bri") and preset_matches(
                             {"seg": active}, {"seg": [{key: value for key, value in segment.items() if key != "n"} for segment in expected]},
                         ):
                             try:
-                                boot = preset_command(incoming, incoming.get("name", "Studio look"))
+                                boot = {**command, "n": str(incoming.get("name", "Studio look"))[:32]}
                                 info = wled_json(base, "/json/info")
                                 max_segments = min(64, info.get("leds", {}).get("maxseg", 32))
                                 boot["seg"] = expected + [{"id": index, "stop": 0} for index in range(len(expected), max_segments)]
@@ -938,7 +1190,7 @@ class Handler(BaseHTTPRequestHandler):
                             else:
                                 base = wled_base(host)
                                 info = wled_json(base, "/json/info")
-                                command = preset_command(selection["body"], "Studio · " + selection["name"])
+                                command = preset_command(selection["body"], "Studio · " + selection["name"], controller=controller)
                                 changed = store_wled_preset(base, selection["slot"], command, info.get("studioPresetStore") is True)
                                 scheduler_runtime(controller).last_key = make_schedule_fingerprint(host, selection)
                                 result = {"ok": True, "changed": changed, "tonight": f'Preset {selection["slot"]} verified'}
@@ -950,7 +1202,7 @@ class Handler(BaseHTTPRequestHandler):
                         for entry in batch:
                             if not isinstance(entry, dict) or type(entry.get("slot")) is not int or entry["slot"] not in {3, *range(200, 251)}:
                                 raise ValueError("Invalid Studio preset slot.")
-                            commands.append((entry["slot"], preset_command(entry.get("body"), entry.get("name", "Studio look"))))
+                            commands.append((entry["slot"], preset_command(entry.get("body"), entry.get("name", "Studio look"), controller=controller)))
                         commands = dict(commands)
                         if path == "/api/schedule/save":
                             schedule = incoming.get("schedule")
@@ -959,7 +1211,7 @@ class Handler(BaseHTTPRequestHandler):
                             validate_timers(incoming.get("timers"))
                             selection = scheduled_selection({"schedule": schedule}, datetime.now().astimezone(), settings.get("timezone", "UTC"))
                             if enabled and schedule.get("onMode") != "none" and selection["body"] is not None:
-                                commands[selection["slot"]] = preset_command(selection["body"], "Studio · " + selection["name"])
+                                commands[selection["slot"]] = preset_command(selection["body"], "Studio · " + selection["name"], controller=controller)
                         base = wled_base(host)
                         non_applying = wled_json(base, "/json/info").get("studioPresetStore") is True
                         changes = store_preset_batch(base, commands, non_applying)
@@ -1020,6 +1272,9 @@ class Handler(BaseHTTPRequestHandler):
                         self.send_json({"ok": True})
                         return
                     previous = read_state(conn, key) or {}
+                    if any(previous.get(field) != value.get(field) for field in ("outputs", "houseViews")):
+                        for runtime in SCHEDULERS.values():
+                            runtime.reset()
                     if (previous.get("host"), previous.get("mode"), previous.get("timezone")) != (
                         value.get("host"), value.get("mode"), value.get("timezone")
                     ):

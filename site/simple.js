@@ -164,7 +164,7 @@
   function frame(now) {
     if (!active) { raf = 0; return; }
     const dt = Math.min(.1, (now - (last || now)) / 1000); last = now; t += dt * 1000;
-    const buf = B.render(view, P, t); H.drawHouse(SV, buf, WZ.bri); drawStrip($('strip'), buf, N);
+    const buf = B.render(view, P, t); H.drawHouse(SV, buf, WZ.bri, { landscape: H.landscapeFor(WZ.id) }); drawStrip($('strip'), buf, N);
     cardT += dt; if (cardT > 1 / 30) { cardT = 0; for (const c of cards) if (c.vis) drawStrip(c.cv, B.render(c.v, c.P, t), N); }
     raf = requestAnimationFrame(frame);
   }
@@ -193,6 +193,7 @@
     if (mounted) return; mounted = true;
     document.getElementById('simple').innerHTML = MARKUP;
     SV = H.makeView($('cv'));
+    const landscapeButton = document.createElement('button'); landscapeButton.className = 'btn'; landscapeButton.textContent = 'Landscape lighting'; landscapeButton.onclick = () => H.openScene(save()); $('toadv').before(landscapeButton);
     $('steps').onclick = e => { const b = e.target.closest('[data-st]'); if (b) { step = +b.dataset.st; renderSteps(); } };
     $('prev').onclick = () => { if (step) { step--; renderSteps(); } };
     $('next').onclick = () => { if (step < STEPS.length - 1) { step++; renderSteps(); } else { save(); H.toast('Saved “' + WZ.name + '” to Saved looks', 'var(--accent)'); } };

@@ -115,6 +115,10 @@
       return json({});
     }
     if (u.startsWith('/api/')) {
+      if (u.startsWith('/api/scene/')) {
+        if (SERVER) return realFetch(url, opt);
+        return u === '/api/scene/catalog' ? json({ sections: [], outputs: {} }) : json({ error: 'Connect Studio to save landscape lighting.' }, 503);
+      }
       if (u === '/api/controllers') return realFetch(url, opt);
       if (u === '/api/controller/landscape') {
         if (REAL) return realFetch(url, opt);

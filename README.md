@@ -20,6 +20,16 @@ Use <code>docker compose up -d --build</code> and open <http://localhost:8080>. 
 
 Each controller has its own photos, looks, playlists, and schedule. Existing installations use their current data as the **Primary controller** profile. Export backups per profile.
 
+## Combine house and landscape lighting in one look
+
+Add and test the landscape controller in **Wiring & setup**. In its **Map property lighting** view, define separate landscape ranges for the front and side of the house, with the correct output and bulb numbers. Use matching elevation photos when positioning the landscape lights for the combined preview.
+
+Switch to the house controller profile and select **Landscape lighting** on a library look or in the Look Builder. Check each landscape section, choose the house section it should match, and select **Save with this look**. Named roof sections and configured house outputs are available as source ranges. Push the look or select it in the house controller's schedule or playlist.
+
+On the first push or preset save, Studio adds WLED DDP network outputs on the house controller and enables live input on the selected landscape receivers. The house controller renders both sets of lights using its effects, palettes and timing. RGBW receivers use a DDP RGBW output. The house controller and local network must stay available while the scene runs. Unselected bulbs on linked receivers are black. The combined look uses the house controller's segment budget, with a maximum of 32 segments.
+
+The preview positions landscape lights from their saved elevation traces and samples the selected house ranges to show their coordinated colors. Effect details can vary with the landscape range's shorter pixel count. Physical streaming should be verified on the installed controllers. **Stop streaming & pause scheduler** removes the managed network outputs and pauses automatic calendar preset updates. Pushing a combined look reconnects its receivers.
+
 ## Proxmox LXC
 
 The [Proxmox installer](deploy/proxmox/README.md) runs Studio directly in an unprivileged Debian container with Nginx and systemd. It includes an in-container `update` command and a migration path from Docker.
