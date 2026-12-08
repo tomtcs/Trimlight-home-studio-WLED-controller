@@ -30,6 +30,11 @@ class SceneDevice(Wled):
                         destination[key] = copy.deepcopy(value)
 
             merge(self.config, body)
+            # TLS6 BusNetwork inherits Bus::getColorOrder(), which always returns
+            # COL_ORDER_RGB (1), regardless of the order supplied in the write.
+            for bus in self.config["hw"]["led"]["ins"]:
+                if bus.get("type") in (80, 88):
+                    bus["order"] = 1
             return {"success": True}
         return super().__call__(base, path, body)
 
@@ -58,6 +63,7 @@ class SceneTests(unittest.TestCase):
                 {"section": "landscape:front:front", "sourceStart": 0, "sourceStop": 326},
                 {"section": "landscape:left:left", "sourceStart": 326, "sourceStop": 724}]}
         self.enterContext(patch.object(server, "wled_json", self.device))
+        self.enterContext(patch.object(server.time, "sleep"))
 
     def device(self, base, path, body=None):
         return {"http://10.1.50.250": self.source, "http://10.1.50.249": self.target}[base](base, path, body)
@@ -69,6 +75,7 @@ class SceneTests(unittest.TestCase):
         self.assertEqual(status, 200, result)
         self.assertEqual(self.source.config["hw"]["led"]["ins"][:3], physical)
         network = self.source.config["hw"]["led"]["ins"][3]
+        self.assertEqual(network["order"], 1)
         self.assertEqual((network["type"], network["pin"], network["start"], network["len"]), (88, [10, 1, 50, 249], 724, 17))
         self.assertEqual(self.target.config["hw"]["led"]["ins"], remote_buses)
         by_name = {segment.get("n"): segment for segment in result["expected"]}
@@ -83,6 +90,41 @@ class SceneTests(unittest.TestCase):
         self.assertEqual(Request("/api/controller/push", self.body).post()[0], 200)
         after = len([body for path, body in self.source.writes if path == "/json/cfg" and "ins" in body.get("hw", {}).get("led", {})])
         self.assertEqual(before, after)
+
+    def test_rgb_receiver_uses_wled_network_color_order_and_retries_without_rewriting(self):
+        self.target = SceneDevice((17,), (16,))
+        for _ in range(2):
+            status, result = Request("/api/controller/push", self.body).post()
+            self.assertEqual(status, 200, result)
+        writes = [body for path, body in self.source.writes
+                  if path == "/json/cfg" and "ins" in body.get("hw", {}).get("led", {})]
+        self.assertEqual(len(writes), 1)
+        network = writes[0]["hw"]["led"]["ins"][-1]
+        self.assertEqual((network["type"], network["order"]), (80, 1))
+
+    def test_retry_accepts_output_left_by_the_previously_failed_verification(self):
+        # The original request sent order=0. WLED retained the output as RGB=1,
+        # while Studio retained its intended topology for retry recovery.
+        network = {"type": 88, "pin": [10, 1, 50, 249], "start": 724, "len": 17}
+        self.source.config["hw"]["led"]["ins"].append({**network, "order": 1, "rgbwm": 0})
+        self.source.config["hw"]["led"]["total"] = 741
+        with server.database() as conn:
+            server.write_state(conn, "scene_outputs", {"landscape": network})
+        status, result = Request("/api/controller/push", self.body).post()
+        self.assertEqual(status, 200, result)
+        self.assertFalse(any(path == "/json/cfg" for path, _ in self.source.writes))
+
+    def test_a_dropped_network_output_still_fails_verification(self):
+        def reject_network(base, path, body=None):
+            response = self.device(base, path, body)
+            if base.endswith(".250") and path == "/json/cfg" and body is not None:
+                self.source.config["hw"]["led"]["ins"] = self.source.config["hw"]["led"]["ins"][:3]
+            return response
+        with patch.object(server, "wled_json", side_effect=reject_network):
+            status, result = Request("/api/controller/push", self.body).post()
+        self.assertEqual(status, 400)
+        self.assertIn("did not retain", result["error"])
+        self.assertFalse(any(path == "/json/state" for path, _ in self.source.writes))
 
     def test_schedule_and_weekday_presets_store_the_combined_scene(self):
         schedule = {"onMode": "sunset", "eveLook": "flag", "default": {"look": "flag", "body": self.body}}
