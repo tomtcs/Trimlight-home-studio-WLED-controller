@@ -11,9 +11,22 @@ permissions:
   contents: read
 
 jobs:
-  esp32-ethernet:
+  esp32:
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - environment: gledopto_elite_tls
+            variant: ESP32-Ethernet
+            filename: WLED_16.0.1-tls6_ESP32_Ethernet.bin
+          - environment: esp32_wifi_tls
+            variant: ESP32
+            filename: WLED_16.0.1-tls6_ESP32.bin
+    env:
+      PIO_ENV: ${{ matrix.environment }}
+      FIRMWARE_NAME: ${{ matrix.filename }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
@@ -32,15 +45,16 @@ jobs:
       - run: python firmware/studio-layers/prepare.py wled
       - run: npm ci
         working-directory: wled
-      - run: pio run -e gledopto_elite_tls
+      - run: pio run -e "$PIO_ENV"
         working-directory: wled
       - name: Validate the ESP32 application image
         run: |
           mkdir -p dist
-          image=wled/.pio/build/gledopto_elite_tls/firmware.bin
+          image="wled/.pio/build/$PIO_ENV/firmware.bin"
           python "$HOME/.platformio/packages/tool-esptoolpy/esptool.py" --chip esp32 image_info --version 2 "$image" | tee dist/image-info.txt
           python - "$image" <<'PY'
           from pathlib import Path
+          import os
           import re
           import struct
           import sys
@@ -50,7 +64,7 @@ jobs:
           for field in ('Checksum', 'Validation hash'):
               if not re.search(rf'^{field}: \S+ \(valid\)$', info, re.MULTILINE):
                   sys.exit(f'ESP32 image {field.lower()} verification failed.')
-          partitions = Path('wled/.pio/build/gledopto_elite_tls/partitions.bin').read_bytes()
+          partitions = (Path('wled/.pio/build') / os.environ['PIO_ENV'] / 'partitions.bin').read_bytes()
           slots = {}
           for offset in range(0, len(partitions) - 31, 32):
               magic, kind, subtype, _, size = struct.unpack_from('<HBBII', partitions, offset)
@@ -65,14 +79,14 @@ jobs:
       - name: Package firmware and corresponding source
         run: |
           mkdir -p dist
-          cp wled/.pio/build/gledopto_elite_tls/firmware.bin dist/WLED_16.0.1-tls6_ESP32_Ethernet.bin
+          cp "wled/.pio/build/$PIO_ENV/firmware.bin" "dist/$FIRMWARE_NAME"
           cp wled/LICENSE dist/WLED-LICENSE
           git -C wled archive HEAD | gzip > dist/wled-16.0.1-gledopto-source.tar.gz
           tar -czf dist/studio-layers-source.tar.gz firmware/studio-layers
           cd dist
-          sha256sum WLED_16.0.1-tls6_ESP32_Ethernet.bin > SHA256SUMS
+          sha256sum "$FIRMWARE_NAME" > SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
-          name: WLED-16.0.1-tls6-ESP32-Ethernet
+          name: WLED-16.0.1-tls6-${{ matrix.variant }}
           path: dist/
           if-no-files-found: error
